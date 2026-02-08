@@ -19,7 +19,6 @@ import java.util.concurrent.atomic.AtomicLong;
  * Provides idempotent writes using unique constraints on page_view_id.
  * Ensures durability for offset commit safety (at-least-once delivery).
  *
- * TODO: Complete the database write implementation
  */
 @Slf4j
 @Component
@@ -88,35 +87,25 @@ public class OutputSink {
      * Write an attributed page view to the database.
      * Uses INSERT OR REPLACE for idempotency (same page_view_id won't create duplicates).
      *
-     * TODO: Complete the implementation
-     * - Serialize the AttributedPageView to JSON
-     * - Set all prepared statement parameters
-     * - Execute the insert
-     * - Increment write counter
-     * - Handle errors appropriately
-     *
      * @param attributedPageView the attributed page view to write
      */
     public synchronized void write(AttributedPageView attributedPageView) {
         try {
-            // TODO: Serialize the entire object to JSON
-            String jsonData = null; // objectMapper.writeValueAsString(attributedPageView);
+            String jsonData = objectMapper.writeValueAsString(attributedPageView);
 
-            // TODO: Set prepared statement parameters
-            // insertStatement.setString(1, attributedPageView.getPageViewId());
-            // insertStatement.setString(2, attributedPageView.getUserId());
-            // insertStatement.setString(3, attributedPageView.getEventTime().toString());
-            // insertStatement.setString(4, attributedPageView.getUrl());
-            // insertStatement.setString(5, attributedPageView.getAttributedCampaignId());
-            // insertStatement.setString(6, attributedPageView.getAttributedClickId());
-            // insertStatement.setString(7, jsonData);
+            insertStatement.setString(1, attributedPageView.getPageViewId());
+            insertStatement.setString(2, attributedPageView.getUserId());
+            insertStatement.setString(3, attributedPageView.getEventTime().toString());
+            insertStatement.setString(4, attributedPageView.getUrl());
+            insertStatement.setString(5, attributedPageView.getAttributedCampaignId());
+            insertStatement.setString(6, attributedPageView.getAttributedClickId());
+            insertStatement.setString(7, jsonData);
 
-            // TODO: Execute the insert
-            // insertStatement.executeUpdate();
-            // long count = writeCount.incrementAndGet();
+            insertStatement.executeUpdate();
+            long count = writeCount.incrementAndGet();
 
             log.debug("Written attributed page view: {} (total writes: {})",
-                attributedPageView.getPageViewId(), writeCount.get());
+                attributedPageView.getPageViewId(), count);
 
         } catch (Exception e) {
             log.error("Failed to write attributed page view: {}", attributedPageView.getPageViewId(), e);
