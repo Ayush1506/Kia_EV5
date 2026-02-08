@@ -15,7 +15,7 @@ from kafka import KafkaProducer
 from kafka.errors import NoBrokersAvailable
 
 
-def create_producer(bootstrap_servers='kafka:29092', max_retries=10):
+def create_producer(bootstrap_servers='localhost:9092', max_retries=10):
     """Create Kafka producer with retry logic."""
     for attempt in range(max_retries):
         try:

@@ -4,7 +4,7 @@ spring:
 
 # Kafka Configuration
 kafka:
-  bootstrap-servers: kafka:29092
+  bootstrap-servers: localhost:9092
   topics:
     page-views: page_views
     ad-clicks: ad_clicks

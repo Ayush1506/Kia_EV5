@@ -20,6 +20,9 @@ echo ""
 echo "✅ All tools are working!"
 echo ""
 echo "Next steps:"
-echo "  mvn clean package"
-echo "  docker compose up -d zookeeper kafka kafka-ui"
-echo "  mvn spring-boot:run"
+echo "  Maven:"
+mvn clean package
+echo "  Docker:"
+docker compose up -d zookeeper kafka kafka-ui
+echo "  Spring boot run:"
+mvn spring-boot:run
