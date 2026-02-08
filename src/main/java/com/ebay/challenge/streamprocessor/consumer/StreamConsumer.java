@@ -54,8 +54,8 @@ public class StreamConsumer {
             joinEngine.processClick(click);
             acknowledgment.acknowledge();
 
-            log.debug("Successfully processed ad click from partition {} offset {}",
-                record.partition(), record.offset());
+            log.debug("Successfully processed ad click {} from partition {} offset {}",
+                    click.getClickId(), record.partition(), record.offset());
 
         } catch (Exception e) {
             log.error("Error processing ad click from partition {} offset {}: {}",
@@ -93,8 +93,8 @@ public class StreamConsumer {
             joinEngine.processPageView(pageView);
             acknowledgment.acknowledge();
 
-            log.debug("Successfully processed page view from partition {} offset {}",
-                record.partition(), record.offset());
+            log.debug("Successfully processed page view {} from partition {} offset {}",
+                    pageView.getEventId(), record.partition(), record.offset());
 
         } catch (Exception e) {
             log.error("Error processing page view from partition {} offset {}: {}",

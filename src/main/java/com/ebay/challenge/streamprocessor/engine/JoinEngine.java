@@ -13,6 +13,10 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Core join engine that performs windowed attribution joins between page views and ad clicks.
@@ -32,6 +36,13 @@ public class JoinEngine {
     private final WatermarkTracker watermarkTracker;
     private final OutputSink outputSink;
 
+    // Buffer to hold page views until they can be safely attributed
+    private final ConcurrentHashMap<String, List<PageViewEvent>> pendingBuffer = new ConcurrentHashMap<>();
+
+    // Track when watermark last changed (for idle detection)
+    private volatile Instant lastWatermark = Instant.MIN;
+    private final AtomicLong lastWatermarkChangeTime = new AtomicLong(System.currentTimeMillis());
+
     /**
      * Process an ad click event.
      * Store the click in state for future attribution.
@@ -43,22 +54,19 @@ public class JoinEngine {
      * @param click the ad click event
      */
     public void processClick(AdClickEvent click) {
-        log.debug("Processing click: {}", click.getClickId());
-
-        if (watermarkTracker.isTooLate(click.getPartition(), click.getEventTime())) {
-            log.warn("Dropping late click {} from partition {} (event_time: {})",
-                click.getClickId(), click.getPartition(), click.getEventTime());
+        if (watermarkTracker.isClickTooLate(click.getPartition(), click.getEventTime())) {
+            log.warn("Dropping late click: {} (EventTime: {})",
+                    click.getClickId(), click.getEventTime());
             return;
         }
 
         clickStore.addClick(click);
-        watermarkTracker.updateWatermark(click.getPartition(), click.getEventTime());
+        watermarkTracker.updateClickWatermark(click.getPartition(), click.getEventTime());
     }
 
     /**
      * Process a page view event.
-     * Find matching click and emit attributed page view.
-     *
+     * Buffers the event instead of emitting immediately.
      * - Check if event is too late using watermarkTracker
      * - Find attributable click from clickStore
      * - Create and emit AttributedPageView
@@ -67,49 +75,90 @@ public class JoinEngine {
      * @param pageView the page view event
      */
     public void processPageView(PageViewEvent pageView) {
-        log.debug("Processing page view: {}", pageView.getEventId());
-
-        if (watermarkTracker.isTooLate(pageView.getPartition(), pageView.getEventTime())) {
-            log.warn("Dropping late page view {} from partition {} (event_time: {})",
-                pageView.getEventId(), pageView.getPartition(), pageView.getEventTime());
+        if (watermarkTracker.isPageViewTooLate(pageView.getPartition(), pageView.getEventTime())) {
+            log.warn("Dropping late page view: {}", pageView.getEventId());
             return;
         }
 
-        AdClickEvent attributableClick = clickStore.findAttributableClick(pageView.getUserId(), pageView.getEventTime());
+        // Buffer the page view
+        pendingBuffer.computeIfAbsent(pageView.getUserId(), k -> new CopyOnWriteArrayList<>())
+                .add(pageView);
 
-        AttributedPageView attributed = AttributedPageView.builder()
-            .pageViewId(pageView.getEventId())
-            .userId(pageView.getUserId())
-            .eventTime(pageView.getEventTime())
-            .url(pageView.getUrl())
-            .attributedCampaignId(attributableClick != null ? attributableClick.getCampaignId() : null)
-            .attributedClickId(attributableClick != null ? attributableClick.getClickId() : null)
-            .build();
-
-        outputSink.write(attributed);
-        watermarkTracker.updateWatermark(pageView.getPartition(), pageView.getEventTime());
+        watermarkTracker.updatePageViewWatermark(pageView.getPartition(), pageView.getEventTime());
     }
 
     /**
-     * Scheduled task to evict old clicks from state.
-     * Runs every 30 seconds to prevent unbounded memory growth.
-     *
-     * - Evict clicks older than the watermark cutoff
-     * - Use clickStore.evictOldClicks() with appropriate cutoff time
+     * Periodically flushes the buffer based on Watermark (Event Time)
+     * or System Clock (Idling Protection).
      */
-    @Scheduled(fixedRate = 30000)
-    public void evictOldClicks() {
-        log.debug("Running state eviction");
-        Instant minWatermark = watermarkTracker.getMinWatermark();
-        if (minWatermark == Instant.MIN) {
-            return;
+    @Scheduled(fixedRate = 2000)
+    public void maintenanceTask() {
+        flushPendingViews();
+        evictOldClicks();
+    }
+
+    private void flushPendingViews() {
+        Instant globalWatermark = watermarkTracker.getGlobalMinWatermark();
+        Duration allowedLateness = watermarkTracker.getAllowedLateness();
+        
+        // Track if watermark has advanced
+        if (!globalWatermark.equals(lastWatermark)) {
+            lastWatermark = globalWatermark;
+            lastWatermarkChangeTime.set(System.currentTimeMillis());
         }
-        Instant cutoff = minWatermark
-            .minus(Duration.ofMinutes(30))
-            .minus(watermarkTracker.getAllowedLateness());
-        int evicted = clickStore.evictOldClicks(cutoff);
-        if (evicted > 0) {
-            log.info("Evicted {} old clicks (cutoff: {})", evicted, cutoff);
-        }
+        
+        // Idle timeout: if no watermark progress for configured idle period, flush all pending
+        long idleMs = System.currentTimeMillis() - lastWatermarkChangeTime.get();
+        long idleTimeoutMs = allowedLateness.toMillis(); // Use lateness as idle timeout
+        boolean streamIdle = idleMs > idleTimeoutMs;
+        
+        log.debug("flushPendingViews: watermark={}, idle={}ms, streamIdle={}", globalWatermark, idleMs, streamIdle);
+
+        pendingBuffer.forEach((userId, views) -> {
+            views.removeIf(event -> {
+                // Condition A: Watermark has passed the event time + lateness
+                boolean watermarkPassed = (globalWatermark != Instant.MIN) &&
+                        globalWatermark.isAfter(event.getEventTime().plus(allowedLateness));
+
+                // Condition B: Stream is idle - no new events advancing watermark
+                if (watermarkPassed || streamIdle) {
+                    emitAttributedView(event);
+                    return true;
+                }
+                return false;
+            });
+
+            if (views.isEmpty()) {
+                pendingBuffer.remove(userId);
+            }
+        });
+    }
+
+    private void emitAttributedView(PageViewEvent view) {
+        // Now that we've waited for the watermark/buffer, we find the best click available
+        AdClickEvent click = clickStore.findAttributableClick(view.getUserId(), view.getEventTime());
+
+        AttributedPageView attributed = AttributedPageView.builder()
+                .pageViewId(view.getEventId())
+                .userId(view.getUserId())
+                .eventTime(view.getEventTime())
+                .url(view.getUrl())
+                .attributedCampaignId(click != null ? click.getCampaignId() : null)
+                .attributedClickId(click != null ? click.getClickId() : null)
+                .build();
+
+        String attributed_str = String.format("AttributedPageView{pageViewId='%s', userId='%s', campaignId='%s', clickId='%s'}",
+                attributed.getPageViewId(), attributed.getUserId(), attributed.getAttributedCampaignId(), attributed.getAttributedClickId());
+        log.info("SAVING: {}", attributed_str);
+        outputSink.write(attributed);
+    }
+
+    private void evictOldClicks() {
+        Instant minWatermark = watermarkTracker.getGlobalMinWatermark();
+        if (minWatermark == Instant.MIN) return;
+
+        // Clicks older than 30 mins (window) + lateness are no longer useful
+        Instant cutoff = minWatermark.minus(Duration.ofMinutes(30)).minus(watermarkTracker.getAllowedLateness());
+        clickStore.evictOldClicks(cutoff);
     }
 }

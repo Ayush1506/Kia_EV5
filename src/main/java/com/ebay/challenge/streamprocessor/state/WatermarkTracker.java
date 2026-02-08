@@ -1,5 +1,6 @@
 package com.ebay.challenge.streamprocessor.state;
 
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -17,81 +18,60 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 @Component
 public class WatermarkTracker {
-
     private final Duration allowedLateness;
 
-    private final ConcurrentHashMap<Integer, Instant> partitionWatermarks = new ConcurrentHashMap<>();
+    // Tracks the furthest timestamp seen in each stream per partition
+    private final ConcurrentHashMap<Integer, Instant> clickFrontier = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, Instant> pvFrontier = new ConcurrentHashMap<>();
+    // Tracks the absolute furthest timestamp seen in the partition (either stream)
+    private final ConcurrentHashMap<Integer, Instant> partitionFrontier = new ConcurrentHashMap<>();
 
-    public WatermarkTracker(@Value("${watermark.allowed-lateness-minutes:2}") int allowedLatenessMinutes) {
+    public WatermarkTracker(
+            @Value("${watermark.allowed-lateness-minutes:2}") int allowedLatenessMinutes) {
         this.allowedLateness = Duration.ofMinutes(allowedLatenessMinutes);
-        log.info("Initialized WatermarkTracker with allowed lateness: {} minutes", allowedLatenessMinutes);
+    }
+
+    public void updateClickWatermark(int p, Instant time) {
+        clickFrontier.compute(p, (k, v) -> (v == null || time.isAfter(v)) ? time : v);
+        updatePartitionFrontier(p, time);
+    }
+
+    public void updatePageViewWatermark(int p, Instant time) {
+        pvFrontier.compute(p, (k, v) -> (v == null || time.isAfter(v)) ? time : v);
+        updatePartitionFrontier(p, time);
+    }
+
+    private void updatePartitionFrontier(int p, Instant time) {
+        partitionFrontier.compute(p, (k, v) -> (v == null || time.isAfter(v)) ? time : v);
     }
 
     /**
-     * Update watermark for a partition based on observed event time.
-     * Watermark advances monotonically (never goes backward).
-     * - Update partition watermark if event time is later than current watermark
-     * - Ensure watermark never goes backward
-     * - Handle concurrent updates
-     *
-     * @param partition the partition ID
-     * @param eventTime the event timestamp
+     * LATENESS CHECK: Compare against the SAME stream's frontier only.
+     * A click is late if it's behind the click frontier.
+     * A page view is late if it's behind the page view frontier.
      */
-    public void updateWatermark(int partition, Instant eventTime) {
-        log.debug("Updating watermark for partition {} with event time {}", partition, eventTime);
-        partitionWatermarks.compute(partition, (k, current) -> 
-            current == null || eventTime.isAfter(current) ? eventTime : current
-        );
+    public boolean isClickTooLate(int p, Instant time) {
+        Instant frontier = clickFrontier.getOrDefault(p, Instant.MIN);
+        return frontier != Instant.MIN && time.isBefore(frontier.minus(allowedLateness));
+    }
+
+    public boolean isPageViewTooLate(int p, Instant time) {
+        Instant frontier = pvFrontier.getOrDefault(p, Instant.MIN);
+        return frontier != Instant.MIN && time.isBefore(frontier.minus(allowedLateness));
     }
 
     /**
-     * Get current watermark for a partition.
-     * - Return current watermark for the partition
-     * - Return Instant.MIN if partition has no watermark yet
-     *
-     * @param partition the partition ID
-     * @return the current watermark, or Instant.MIN if not yet initialized
+     * FLUSH CHECK: Use the Global Minimum.
+     * We only flush when the SLOWEST stream has passed the event time + lateness.
      */
-    public Instant getWatermark(int partition) {
-        return partitionWatermarks.getOrDefault(partition, Instant.MIN);
+    public Instant getGlobalMinWatermark() {
+        // If one stream is empty, we use the other's frontier as the baseline
+        Instant minClick = clickFrontier.values().stream().min(Instant::compareTo).orElse(Instant.MAX);
+        Instant minPv = pvFrontier.values().stream().min(Instant::compareTo).orElse(Instant.MAX);
+
+        Instant min = minClick.isBefore(minPv) ? minClick : minPv;
+        return min == Instant.MAX ? Instant.MIN : min;
     }
 
-    /**
-     * Check if an event is too late (beyond allowed lateness).
-     * - Calculate cutoff time as: watermark - allowedLateness
-     * - Return true if event is before cutoff time
-     * - Handle case when watermark is not yet initialized
-     *
-     * @param partition the partition ID
-     * @param eventTime the event timestamp
-     * @return true if the event is too late and should be dropped
-     */
-    public boolean isTooLate(int partition, Instant eventTime) {
-        Instant watermark = getWatermark(partition);
-        if (watermark == Instant.MIN) {
-            return false;
-        }
-        Instant cutoff = watermark.minus(allowedLateness);
-        return eventTime.isBefore(cutoff);
-    }
-
-    /**
-     * Get the allowed lateness duration.
-     *
-     * @return the allowed lateness duration
-     */
-    public Duration getAllowedLateness() {
-        return allowedLateness;
-    }
-
-    /**
-     * Get the minimum watermark across all partitions.
-     *
-     * @return the minimum watermark, or Instant.MIN if no partitions tracked
-     */
-    public Instant getMinWatermark() {
-        return partitionWatermarks.values().stream()
-            .min(Instant::compareTo)
-            .orElse(Instant.MIN);
-    }
+    public Duration getAllowedLateness() { return allowedLateness; }
 }
