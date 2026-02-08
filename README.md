@@ -96,6 +96,165 @@ docker compose down
 
 See [CHALLENGE.md](CHALLENGE.md) for detailed requirements and design documentation.
 
+---
+
+## Technical Documentation
+
+### Watermark Logic
+
+Watermarks track the progress of event-time across the stream, enabling correct handling of out-of-order events.
+
+**Per-Stream Frontiers:**
+- `clickFrontier[partition]`: Highest event_time seen in ad_clicks for each partition
+- `pvFrontier[partition]`: Highest event_time seen in page_views for each partition
+
+**Lateness Check:**
+```
+isLate(event) = event.eventTime < frontier[partition] - allowedLateness
+```
+
+Events arriving with event_time more than `allowedLateness` behind their stream's frontier are dropped.
+
+**Flush Decision:**
+```
+globalWatermark = min(min(clickFrontiers), min(pvFrontiers))
+flush(pageView) when globalWatermark > pageView.eventTime + allowedLateness
+```
+
+Page views are flushed only when both streams have advanced past the lateness window, ensuring late-arriving clicks can still be attributed.
+
+---
+
+### Write Semantics
+
+**Emit-Once with Idempotent Writes:**
+
+- Each page view is emitted exactly once when its watermark window closes
+- Output uses `INSERT OR REPLACE` on `page_view_id` primary key
+- If the same page view is reprocessed (after crash), it overwrites the existing record with identical data
+- No update/retraction mechanism - attribution is final once emitted
+
+**Why not emit-and-update?**
+- Simpler implementation
+- Lower write amplification
+- Downstream consumers don't need to handle retractions
+- Tradeoff: Must wait for watermark before emitting (adds latency equal to `allowedLateness`)
+
+---
+
+### Delivery Guarantees & Failure Modes
+
+**Guarantee: At-Least-Once with Idempotent Sink**
+
+| Component | Guarantee | Mechanism |
+|-----------|-----------|----------|
+| Kafka Consumer | At-least-once | Manual offset commit after processing |
+| Output Sink | Idempotent | `INSERT OR REPLACE` on primary key |
+| End-to-end | Effectively once | Duplicates are deduplicated by sink |
+
+**Failure Scenarios:**
+
+| Failure Point | Data Impact | Recovery Behavior |
+|---------------|-------------|-------------------|
+| Crash after Kafka read, before processing | None | Event redelivered, processed normally |
+| Crash after processing, before offset commit | Duplicate processing | Idempotent write overwrites identical data |
+| Crash after offset commit | None | Processing continues from committed offset |
+| Crash with buffered page views | Page views reprocessed | Clicks may be missing (see below) |
+
+**Known Limitation:**
+
+In-memory state (click store, pending buffer, watermarks) is lost on crash. On restart:
+- Kafka offsets resume from last commit
+- Click events before the restart point are NOT replayed (offsets already committed)
+- Page views may get null attribution if their matching click was processed before crash
+
+**Mitigation:** For production use, consider:
+- State checkpointing to persistent storage
+- Or accept that crash recovery may result in some null attributions
+
+---
+
+### Concurrency Model
+
+**Thread Architecture:**
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Spring Kafka                          │
+├─────────────────────────────────────────────────────────┤
+│  ad_clicks topic        │  page_views topic             │
+│  ┌─────────────────┐    │  ┌─────────────────┐          │
+│  │ Consumer Thread │    │  │ Consumer Thread │          │
+│  │   (per partition)│   │  │   (per partition)│         │
+│  └────────┬────────┘    │  └────────┬────────┘          │
+└───────────┼─────────────┴───────────┼───────────────────┘
+            │                         │
+            ▼                         ▼
+┌─────────────────────────────────────────────────────────┐
+│                     JoinEngine                           │
+│  ┌─────────────────┐    ┌─────────────────┐             │
+│  │ ClickStateStore │    │  PendingBuffer  │             │
+│  │ (ConcurrentHash │    │ (ConcurrentHash │             │
+│  │  + SkipListSet) │    │  + COWArrayList)│             │
+│  └─────────────────┘    └─────────────────┘             │
+└─────────────────────────────────────────────────────────┘
+            │
+            ▼ (scheduled task, single thread)
+┌─────────────────────────────────────────────────────────┐
+│                    OutputSink                            │
+│              (synchronized writes)                       │
+└─────────────────────────────────────────────────────────┘
+```
+
+**Thread Safety:**
+- `ClickStateStore`: `ConcurrentHashMap` + `ConcurrentSkipListSet` for lock-free reads
+- `PendingBuffer`: `ConcurrentHashMap` + `CopyOnWriteArrayList` for safe iteration during flush
+- `OutputSink`: `synchronized` write method (SQLite is single-writer)
+- `WatermarkTracker`: `ConcurrentHashMap.compute()` for atomic updates
+
+**Concurrency Configuration:**
+- `kafka.consumer.concurrency=3`: 3 consumer threads per topic
+- Partitions are distributed across threads (1 partition = 1 thread)
+
+---
+
+### Capacity Planning & Scaling
+
+**State Size Estimation:**
+
+| State | Size per Entry | Retention | Formula |
+|-------|---------------|-----------|--------|
+| Click Store | ~200 bytes | 30 min + lateness | `clicks_per_sec × 32 min × 200 bytes` |
+| Pending Buffer | ~150 bytes | Until watermark passes | `page_views_per_sec × lateness × 150 bytes` |
+| Watermarks | ~50 bytes | Per partition | `num_partitions × 50 bytes` |
+
+**Example (1000 events/sec, 2 min lateness):**
+- Click Store: 1000 × 1920 sec × 200 bytes = ~384 MB
+- Pending Buffer: 1000 × 120 sec × 150 bytes = ~18 MB
+- Total: ~400 MB heap for state
+
+**Scaling Strategies:**
+
+| Dimension | Strategy |
+|-----------|----------|
+| **Throughput** | Add Kafka partitions + increase consumer concurrency |
+| **State size** | Partition by user_id to distribute state across instances |
+| **Latency** | Reduce `allowedLateness` (tradeoff: more late event drops) |
+| **Availability** | Run multiple instances with different consumer groups (duplicate processing) |
+
+**Horizontal Scaling:**
+
+To scale beyond single instance:
+1. Partition Kafka topics by `user_id`
+2. Run N instances, each consuming a subset of partitions
+3. State is naturally partitioned (user's clicks and page views go to same instance)
+
+**Bottlenecks:**
+- SQLite sink is single-threaded (consider PostgreSQL/MySQL for higher write throughput)
+- In-memory state limits vertical scaling (consider RocksDB for larger state)
+
+---
+
 ## Design Decisions & Tradeoffs
 
 ### Watermark-Based Lateness
