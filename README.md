@@ -1,230 +1,144 @@
-# Real-time Session Attribution with Windowed Stream Joins
+# Stream Attribution Processor
 
-## Welcome!
+A real-time stream processor that joins page view and ad click events to produce attributed page views.
 
-You have received your first challenge to become a part of an awesome team!
+## Prerequisites
 
-**A note about AI tools:** Using AI is not forbidden, but keep in mind this challenge is designed to understand your capabilities. The more you rely on AI, the less we'll understand your real code skills, problem-solving approach, and architectural thinking. We encourage you to use AI as a productivity tool, but make sure the core design decisions and implementation logic reflect your own understanding.
+- Java 21
+- Maven 3.8+
+- Docker & Docker Compose
+- Python 3.x (for data generator)
 
----
+## Setup
 
-## Challenge Overview
+### 1. Start Infrastructure
 
-Implement a **stream processor** that consumes two event streams and produces an output stream with joined data. This challenge will demonstrate your ability to handle **stream joins, real-time data, delivery guarantees, and concurrency** in a production-like streaming system.
-
-### What You'll Build
-
-A stream processing system that joins two event streams:
-
-**Stream A: `page_view` events**
-- `user_id`, `event_time`, `url`, `event_id`
-
-**Stream B: `ad_click` events**
-- `user_id`, `event_time`, `campaign_id`, `click_id`
-
-**Goal:** For each `page_view`, attach the **most recent** `ad_click` for the same `user_id` that happened within **30 minutes** prior to `page_view` event in **event time**, and emit new `attributed_page_view` event with fields:
-
-- `page_view_id`, `page_id`, `user_id`, `event_time`, `url`, `attributed_campaign_id` (nullable), `attributed_click_id` (nullable)
-
-### Example Flow
-
-```
-User clicks ad for campaign X (12:00) → User views page (12:01) → Output: Page view attributed to ad campaign X
-User views page (12:05) → No prior click for that user on that page → Output: Page view with nulls in `attributed_campaign_id` and `attributed_click_id`
+```bash
+docker compose up -d zookeeper kafka
 ```
 
----
+### 2. Build the Processor
 
-## Important: Repository Naming
-
-**To avoid this challenge being tracked or indexed online, you must name your repository as a car brand and model.**
-
-Examples: `tesla-model-s`, `honda-civic`, `ford-mustang`, `toyota-camry`
-
-**Do not** use terms like "challenge", "interview", "stream-processor", etc. in your repository name.
-
----
-
-## Requirements
-
-### 1) Stream Join + Out-of-Order Handling
-
-* Events arrive **out of order** (with respect to `event_time`)
-* You must support **watermarks**:
-  * Configurable allowed lateness (max 15 minutes)
-* A `page_view` can be emitted when you are confident no other `ad_click` will arrive that should supersede attribution (based on watermark), **or** you can emit updates to already produced `attributed_page_view` (but then specify your update strategy clearly).
-
-**Edge cases to handle:**
-
-* Click arrives after its page_view (but still within lateness)
-* Multiple clicks in the 30-min window → pick the latest click
-* Duplicate clicks in the 30-min window → emit only one attributed page view
-* Late events beyond allowed lateness → drop or dead-letter (must be explicit)
-
-### 2) Offset Management & Delivery Guarantees
-
-* Input streams provide offsets (like Kafka):
-  * `partition`, `offset`, `payload`
-* You must implement a **consumer loop** that:
-  * Consumes events from both streams
-  * Implements join logic according to above spec
-  * Writes output to a sink (local file or local DB) and commits consumed offsets to the stream
-* Your implementation must be resilient to crashes and restarts. Document your delivery guarantees and what happens under different failure scenarios.
-
-### 3) Concurrency
-
-To achieve high throughput, your implementation should use multiple workers/threads to process partitions and/or batches concurrently. Make sure your implementation is thread-safe and works correctly under concurrent load.
-
-### 5) Determinism + Testability
-
-Provide a deterministic test harness:
-
-* Feed a fixed set of events with known ordering and offsets
-* Assert output records exactly (including attribution correctness)
-* Include restart test: process half, crash, restart, ensure correctness
-
----
-
-## Input/Output Contract
-
-### Input
-
-Two streams that yield records:
-
-```
-(topic, partition, offset, payload_json)
+```bash
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+mvn clean package -DskipTests
 ```
 
-### Output
+### 3. Install Python Dependencies (for data generator)
 
-A sink interface:
-
-```
-write(record)
-```
-
-Offset commit interface:
-
-```
-commit(topic, partition, offset)
-```
----
-
-## Deliverables
-
-1. **Working processor implementation** (language of choice: Java or Scala)
-2. **Documentation explaining:**
-   * Watermark logic
-   * Write semantics (emit-once vs update)
-   * Delivery guarantees (at-least-once, exactly-once, idempotence, etc.) and failure modes
-   * Concurrency model
-   * Capacity planning and scaling (state size, number of workers/instances)
-3. **Tests for:**
-   * Out-of-order events
-   * Late data
-   * Restart with committed offsets
-   * Concurrent partitions
-4. **README with:**
-   * Setup instructions
-   * How to run the processor
-   * How to verify results
-
----
-
-## Bonus Challenge
-
-**Frontend Dashboard (optional, can be AI-generated)**
-
-Create a simple web interface that shows the data flow in real-time:
-
-* Visual representation of incoming events (clicks and page views)
-* Current watermark position
-* Attribution matches being made
-* State size / memory usage
-* Processing lag by partition
-
-This can be built with any framework (React, Vue, simple HTML/JS) and can leverage AI code generation tools. The focus is on **visualizing the streaming concepts**, not frontend engineering excellence.
-
-Example features:
-* Live event stream visualization
-* Attribution timeline view
-* Metrics dashboard (throughput, latency, state size)
-* Event inspector (click any event to see its journey)
-
----
-
-## Event Schemas
-
-### Input: Page View Event
-```json
-{
-  "user_id": "user_1",
-  "event_time": "2024-01-01T12:10:00Z",
-  "url": "https://example.com/product",
-  "event_id": "pv_1"
-}
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install kafka-python
 ```
 
-### Input: Ad Click Event
-```json
-{
-  "user_id": "user_1",
-  "event_time": "2024-01-01T12:00:00Z",
-  "campaign_id": "campaign_A",
-  "click_id": "click_1"
-}
+## Running the Processor
+
+### 1. Start the Stream Processor
+
+```bash
+mvn spring-boot:run
 ```
 
-### Output: Attributed Page View
-```json
-{
-  "page_view_id": "pv_1",
-  "user_id": "user_1",
-  "event_time": "2024-01-01T12:10:00Z",
-  "url": "https://example.com/product",
-  "attributed_campaign_id": "campaign_A",
-  "attributed_click_id": "click_1"
-}
+### 2. Generate Test Data
+
+In a separate terminal:
+
+```bash
+source .venv/bin/activate
+python3 data_generator.py
 ```
 
-## Test Scenarios
+## Verify Results
 
-The data generator creates events covering these edge cases:
+### Query the Output Database
 
-| Scenario | Description | Expected Behavior |
-|----------|-------------|-------------------|
-| **Normal** | Click at 12:00, page view at 12:10 | Attributes to campaign |
-| **Out-of-order** | Page view arrives before its click | Handles via watermarks |
-| **Multiple clicks** | 2+ clicks in 30-min window | Attributes to most recent |
-| **Old click** | Click >30 minutes before page view | No attribution |
-| **Late event** | Event beyond allowed lateness (2 min) | Dropped |
-| **No click** | Page view with no prior click | Null attribution |
+```bash
+sqlite3 ./output/attributed_page_views.db "SELECT page_view_id, user_id, attributed_campaign_id, attributed_click_id FROM attributed_page_views ORDER BY page_view_id"
+```
 
----
+### Expected Results
 
-## Extension Ideas (Optional)
+| page_view_id | user_id | attributed_campaign_id | attributed_click_id |
+|--------------|---------|------------------------|---------------------|
+| pv_1 | user_1 | campaign_A | click_1 |
+| pv_2 | user_2 | campaign_B | click_2 |
+| pv_3 | user_3 | campaign_D | click_3b |
+| pv_4 | user_4 | NULL | NULL |
+| pv_5 | user_5 | campaign_F | click_5 |
+| pv_6 | user_6 | NULL | NULL |
 
-If you finish the core requirements and want to go further, consider these extensions:
+## Configuration
 
-* **Backpressure:** Simulate slow sink and ensure consumers don't OOM
-* **Skew handling:** Hot users / hot partitions—how to mitigate contention
-* **Metrics & Monitoring:** Add instrumentation to track processing latency, throughput, and state size
+Edit `src/main/resources/application.yml`:
 
----
+| Property | Default | Description |
+|----------|---------|-------------|
+| `watermark.allowed-lateness-minutes` | 2 | Max lateness for out-of-order events |
+| `kafka.consumer.concurrency` | 3 | Consumer threads per topic |
 
-## Learning Resources
+## Clean Up
 
-- [Kafka Documentation](https://kafka.apache.org/documentation/)
-- [Spring Kafka Reference](https://spring.io/projects/spring-kafka)
-- [Streaming Systems Book](http://streamingsystems.net/)
-- [The Dataflow Model Paper](https://research.google/pubs/pub43864/)
+```bash
+# Stop processor (Ctrl+C)
+# Remove output database
+rm -f ./output/attributed_page_views.db
 
----
+# Reset Kafka offsets
+docker exec kafka kafka-consumer-groups --bootstrap-server localhost:9092 \
+  --group stream-processor-group --reset-offsets --to-earliest --all-topics --execute
 
-## Questions?
+# Stop infrastructure
+docker compose down
+```
 
-If you have questions about the requirements, edge cases, or technical setup, please reach out to your contact person.
+## Architecture
 
----
+See [CHALLENGE.md](CHALLENGE.md) for detailed requirements and design documentation.
 
-**Good luck, and we're excited to see your solution! 🚀**
+## Design Decisions & Tradeoffs
+
+### Watermark-Based Lateness
+
+The processor uses **per-stream watermarks** to determine if an event is "too late":
+- A click is late if its event_time is behind the **click stream's frontier** by more than `allowedLateness`
+- A page view is late if its event_time is behind the **page view stream's frontier** by more than `allowedLateness`
+
+### Why pv_5 Gets Attributed to campaign_F
+
+In the test data, user_5 has:
+- `pv_5`: event_time 12:45, arrives at processing_time 12:45
+- `click_5`: event_time 12:40, arrives at processing_time 12:50 ("late" in wall-clock terms)
+
+**Why click_5 is NOT dropped:**
+
+Watermark-based lateness compares an event against **other events in the same stream**, not wall-clock time. When click_5 arrives:
+- Click frontier is at 12:40 (from click_4)
+- click_5's event_time (12:40) is NOT behind frontier - 2min = 12:38
+- Therefore, click_5 is accepted
+
+**Alternative approach (not taken):** Use a combined partition frontier across both streams. This would drop click_5 because the page view frontier would be at 12:45, making click_5 late. However, this creates a problem: in concurrent consumption, one stream can race ahead and incorrectly drop valid events from the slower stream.
+
+### Tradeoffs
+
+| Approach | Pros | Cons |
+|----------|------|------|
+| **Per-stream frontier (chosen)** | Deterministic, no race conditions between streams | Late clicks relative to page views may still be accepted |
+| **Combined partition frontier** | Stricter lateness enforcement | Non-deterministic under concurrent consumption |
+| **Wall-clock based lateness** | Simple to understand | Not reproducible, depends on processing speed |
+
+### Flush Strategy
+
+Page views are buffered and flushed when:
+1. **Watermark passes**: Global min watermark > event_time + allowedLateness (deterministic)
+2. **Stream idle**: No watermark progress for `allowedLateness` duration (handles end-of-stream)
+
+This ensures:
+- Out-of-order clicks arriving within lateness window are correctly attributed
+- Buffered events eventually flush even when no new events arrive
+
+### Delivery Guarantees
+
+- **At-least-once delivery**: Offsets committed after processing
+- **Idempotent writes**: SQLite uses `INSERT OR REPLACE` on page_view_id
+- **Crash recovery**: On restart, uncommitted events are reprocessed
