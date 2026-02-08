@@ -8,6 +8,7 @@ import com.ebay.challenge.streamprocessor.state.ClickStateStore;
 import com.ebay.challenge.streamprocessor.state.WatermarkTracker;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -37,7 +38,10 @@ public class JoinEngine {
     private final OutputSink outputSink;
 
     // Buffer to hold page views until they can be safely attributed
-    private final ConcurrentHashMap<String, List<PageViewEvent>> pendingBuffer = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<PendingPageView>> pendingBuffer = new ConcurrentHashMap<>();
+
+    // Wrapper to hold page view with its acknowledgment for deferred commit
+    private record PendingPageView(PageViewEvent event, Acknowledgment ack) {}
 
     // Track when watermark last changed (for idle detection)
     private volatile Instant lastWatermark = Instant.MIN;
@@ -67,22 +71,21 @@ public class JoinEngine {
     /**
      * Process a page view event.
      * Buffers the event instead of emitting immediately.
-     * - Check if event is too late using watermarkTracker
-     * - Find attributable click from clickStore
-     * - Create and emit AttributedPageView
-     * - Update watermark for the partition
+     * Offset commit is deferred until the page view is flushed.
      *
      * @param pageView the page view event
+     * @param ack the Kafka acknowledgment for deferred commit
      */
-    public void processPageView(PageViewEvent pageView) {
+    public void processPageView(PageViewEvent pageView, Acknowledgment ack) {
         if (watermarkTracker.isPageViewTooLate(pageView.getPartition(), pageView.getEventTime())) {
             log.warn("Dropping late page view: {}", pageView.getEventId());
+            ack.acknowledge(); // Ack dropped events to avoid reprocessing
             return;
         }
 
-        // Buffer the page view
+        // Buffer the page view with its acknowledgment
         pendingBuffer.computeIfAbsent(pageView.getUserId(), k -> new CopyOnWriteArrayList<>())
-                .add(pageView);
+                .add(new PendingPageView(pageView, ack));
 
         watermarkTracker.updatePageViewWatermark(pageView.getPartition(), pageView.getEventTime());
     }
@@ -115,7 +118,8 @@ public class JoinEngine {
         log.debug("flushPendingViews: watermark={}, idle={}ms, streamIdle={}", globalWatermark, idleMs, streamIdle);
 
         pendingBuffer.forEach((userId, views) -> {
-            views.removeIf(event -> {
+            views.removeIf(pending -> {
+                PageViewEvent event = pending.event();
                 // Condition A: Watermark has passed the event time + lateness
                 boolean watermarkPassed = (globalWatermark != Instant.MIN) &&
                         globalWatermark.isAfter(event.getEventTime().plus(allowedLateness));
@@ -123,6 +127,10 @@ public class JoinEngine {
                 // Condition B: Stream is idle - no new events advancing watermark
                 if (watermarkPassed || streamIdle) {
                     emitAttributedView(event);
+                    // Commit offset after successful write
+                    if (pending.ack() != null) {
+                        pending.ack().acknowledge();
+                    }
                     return true;
                 }
                 return false;

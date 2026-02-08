@@ -68,13 +68,8 @@ public class StreamConsumer {
      * Consume page view events from Kafka.
      *
      * Each partition is processed by a dedicated thread (configured via concurrency).
-     * Offsets are committed manually after successful processing to ensure at-least-once delivery.
-     *
-     * - Parse JSON to PageViewEvent
-     * - Set partition and offset metadata
-     * - Process through joinEngine
-     * - Acknowledge offset on success
-     * - Handle errors appropriately
+     * Offsets are committed AFTER the page view is flushed and written to the sink.
+     * This ensures no data loss if crash occurs between buffering and flush.
      */
     @KafkaListener(
         topics = "${kafka.topics.page-views:page_views}",
@@ -90,8 +85,8 @@ public class StreamConsumer {
             pageView.setPartition(record.partition());
             pageView.setOffset(record.offset());
 
-            joinEngine.processPageView(pageView);
-            acknowledgment.acknowledge();
+            // Pass acknowledgment to JoinEngine for deferred commit after flush
+            joinEngine.processPageView(pageView, acknowledgment);
 
             log.debug("Successfully processed page view {} from partition {} offset {}",
                     pageView.getEventId(), record.partition(), record.offset());

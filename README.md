@@ -148,29 +148,39 @@ Page views are flushed only when both streams have advanced past the lateness wi
 
 | Component | Guarantee | Mechanism |
 |-----------|-----------|----------|
-| Kafka Consumer | At-least-once | Manual offset commit after processing |
+| Kafka Consumer (clicks) | At-least-once | Offset commit after storing in state |
+| Kafka Consumer (page views) | At-least-once | **Deferred offset commit after flush** |
 | Output Sink | Idempotent | `INSERT OR REPLACE` on primary key |
 | End-to-end | Effectively once | Duplicates are deduplicated by sink |
+
+**Deferred Offset Commit for Page Views:**
+
+Page view offsets are NOT committed immediately upon consumption. Instead:
+1. Page view is buffered with its Kafka `Acknowledgment`
+2. When watermark passes and page view is flushed to sink
+3. Only then is the offset committed
+
+This ensures that if a crash occurs while page views are buffered, they will be redelivered on restart.
 
 **Failure Scenarios:**
 
 | Failure Point | Data Impact | Recovery Behavior |
 |---------------|-------------|-------------------|
-| Crash after Kafka read, before processing | None | Event redelivered, processed normally |
-| Crash after processing, before offset commit | Duplicate processing | Idempotent write overwrites identical data |
+| Crash after Kafka read, before buffering | None | Event redelivered, processed normally |
+| Crash with buffered page views | None | **Page views redelivered (offset not committed)** |
+| Crash after flush, before offset commit | Duplicate processing | Idempotent write overwrites identical data |
 | Crash after offset commit | None | Processing continues from committed offset |
-| Crash with buffered page views | Page views reprocessed | Clicks may be missing (see below) |
 
 **Known Limitation:**
 
-In-memory state (click store, pending buffer, watermarks) is lost on crash. On restart:
-- Kafka offsets resume from last commit
-- Click events before the restart point are NOT replayed (offsets already committed)
-- Page views may get null attribution if their matching click was processed before crash
+In-memory click state is lost on crash. On restart:
+- Click offsets were already committed (clicks are state, not output)
+- Click events before the restart point are NOT replayed
+- Page views will be redelivered but may get null attribution if their matching click was processed before crash
 
 **Mitigation:** For production use, consider:
 - State checkpointing to persistent storage
-- Or accept that crash recovery may result in some null attributions
+- Or accept that crash recovery may result in some null attributions for clicks processed before crash
 
 ---
 
@@ -298,6 +308,6 @@ This ensures:
 
 ### Delivery Guarantees
 
-- **At-least-once delivery**: Offsets committed after processing
+- **At-least-once delivery**: Page view offsets committed only after flush to sink
 - **Idempotent writes**: SQLite uses `INSERT OR REPLACE` on page_view_id
-- **Crash recovery**: On restart, uncommitted events are reprocessed
+- **Crash recovery**: Buffered page views are redelivered on restart

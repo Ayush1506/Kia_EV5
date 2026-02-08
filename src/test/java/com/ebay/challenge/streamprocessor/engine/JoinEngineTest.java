@@ -53,7 +53,7 @@ class JoinEngineTest {
                 .eventId("pv_1")
                 .partition(0)
                 .build();
-        joinEngine.processPageView(pageView);
+        joinEngine.processPageView(pageView, null);
 
         // Advance watermark to trigger flush
         advanceWatermarkAndFlush(BASE_TIME.plusSeconds(900)); // 12:15
@@ -77,7 +77,7 @@ class JoinEngineTest {
                 .eventId("pv_2")
                 .partition(0)
                 .build();
-        joinEngine.processPageView(pageView);
+        joinEngine.processPageView(pageView, null);
 
         // Click at 12:12 arrives later (out of order but within lateness)
         AdClickEvent click = AdClickEvent.builder()
@@ -127,7 +127,7 @@ class JoinEngineTest {
                 .url("https://example.com")
                 .eventId("pv_3")
                 .partition(0)
-                .build());
+                .build(), null);
 
         advanceWatermarkAndFlush(BASE_TIME.plusSeconds(2100)); // 12:35
 
@@ -157,7 +157,7 @@ class JoinEngineTest {
                 .url("https://example.com")
                 .eventId("pv_4")
                 .partition(0)
-                .build());
+                .build(), null);
 
         advanceWatermarkAndFlush(BASE_TIME.plusSeconds(4500)); // 13:15
 
@@ -178,7 +178,7 @@ class JoinEngineTest {
                 .url("https://example.com")
                 .eventId("pv_6")
                 .partition(0)
-                .build());
+                .build(), null);
 
         advanceWatermarkAndFlush(BASE_TIME.plusSeconds(5100));
 
