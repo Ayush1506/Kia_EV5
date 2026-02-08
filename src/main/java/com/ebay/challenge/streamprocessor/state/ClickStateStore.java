@@ -6,6 +6,10 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListSet;
+
+import static java.util.Comparator.comparing;
 
 /**
  * Stores ad click events partitioned by user_id for efficient windowed joins.
@@ -13,7 +17,6 @@ import java.time.Instant;
  * Thread-safe implementation with per-user locking for fine-grained concurrency.
  * Implements state eviction to prevent unbounded memory growth.
  *
- * TODO: Implement thread-safe state storage and retrieval
  */
 @Slf4j
 @Component
@@ -22,13 +25,11 @@ public class ClickStateStore {
     // Attribution window: clicks within last 30 minutes can be attributed
     private static final Duration ATTRIBUTION_WINDOW = Duration.ofMinutes(30);
 
-    // TODO: Add data structures to store clicks per user
-    // Hint: Consider using ConcurrentHashMap and TreeSet for thread-safe, sorted storage
+    private final ConcurrentHashMap<String, ConcurrentSkipListSet<AdClickEvent>> userClicks = new ConcurrentHashMap<>();
 
     /**
      * Add a click event to the state store.
      *
-     * TODO: Implement thread-safe click storage
      * - Use locks for thread safety
      * - Store clicks sorted by event time (most recent first)
      * - Handle concurrent access properly
@@ -36,14 +37,17 @@ public class ClickStateStore {
      * @param click the ad click event
      */
     public void addClick(AdClickEvent click) {
-        // TODO: Implement this method
         log.debug("Adding click {} for user {}", click.getClickId(), click.getUserId());
+        userClicks.computeIfAbsent(click.getUserId(), k -> 
+            new ConcurrentSkipListSet<>(
+                comparing(AdClickEvent::getEventTime).reversed()
+            )
+        ).add(click);
     }
 
     /**
      * Find the most recent click for a user within the attribution window.
      *
-     * TODO: Implement attribution logic
      * - Search for clicks in window: [pageViewTime - 30 minutes, pageViewTime]
      * - Return the most recent click within the window
      * - Return null if no click found
@@ -53,8 +57,25 @@ public class ClickStateStore {
      * @return the most recent click within 30 minutes before the page view, or null if none found
      */
     public AdClickEvent findAttributableClick(String userId, Instant pageViewTime) {
-        // TODO: Implement this method
         log.debug("Finding attributable click for user {} at time {}", userId, pageViewTime);
+        
+        ConcurrentSkipListSet<AdClickEvent> clicks = userClicks.get(userId);
+        if (clicks == null) {
+            return null;
+        }
+        
+        Instant windowStart = pageViewTime.minus(ATTRIBUTION_WINDOW);
+        
+        for (AdClickEvent click : clicks) {
+            if (click.getEventTime().isAfter(pageViewTime)) {
+                continue;
+            }
+            if (click.getEventTime().isBefore(windowStart)) {
+                break;
+            }
+            return click;
+        }
+        
         return null;
     }
 
@@ -62,7 +83,6 @@ public class ClickStateStore {
      * Evict old clicks that are beyond the retention window.
      * Prevents unbounded memory growth.
      *
-     * TODO: Implement state eviction
      * - Remove clicks older than the cutoff time
      * - Clean up empty user entries
      * - Return count of evicted clicks
@@ -71,9 +91,21 @@ public class ClickStateStore {
      * @return number of clicks evicted
      */
     public int evictOldClicks(Instant cutoffTime) {
-        // TODO: Implement this method
         log.debug("Evicting clicks older than {}", cutoffTime);
-        return 0;
+        int evictedCount = 0;
+        
+        for (var entry : userClicks.entrySet()) {
+            var clicks = entry.getValue();
+            int sizeBefore = clicks.size();
+            clicks.removeIf(click -> click.getEventTime().isBefore(cutoffTime));
+            evictedCount += sizeBefore - clicks.size();
+            
+            if (clicks.isEmpty()) {
+                userClicks.remove(entry.getKey());
+            }
+        }
+        
+        return evictedCount;
     }
 
     /**
@@ -82,7 +114,6 @@ public class ClickStateStore {
      * @return total click count across all users
      */
     public long getTotalClickCount() {
-        // TODO: Implement this method
-        return 0;
+        return userClicks.values().stream().mapToLong(ConcurrentSkipListSet::size).sum();
     }
 }
