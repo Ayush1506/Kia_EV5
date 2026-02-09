@@ -6,11 +6,14 @@ import com.ebay.challenge.streamprocessor.model.PageViewEvent;
 import com.ebay.challenge.streamprocessor.output.OutputSink;
 import com.ebay.challenge.streamprocessor.state.ClickStateStore;
 import com.ebay.challenge.streamprocessor.state.WatermarkTracker;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.kafka.support.Acknowledgment;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -30,7 +33,7 @@ class JoinEngineTest {
         clickStore = new ClickStateStore();
         watermarkTracker = new WatermarkTracker(2); // 2 min lateness
         outputSink = mock(OutputSink.class);
-        joinEngine = new JoinEngine(clickStore, watermarkTracker, outputSink);
+        joinEngine = new JoinEngine(clickStore, watermarkTracker, outputSink, new SimpleMeterRegistry());
     }
 
     @Test
@@ -214,6 +217,94 @@ class JoinEngineTest {
 
         // Verify the late click was not stored
         assertNull(clickStore.findAttributableClick("user_late", BASE_TIME.plusSeconds(300)));
+    }
+
+    /**
+     * Restart test: process half, crash, restart, ensure correctness.
+     * Simulates crash by checking that offsets are only committed after flush.
+     */
+    @Test
+    void restartRecovery_uncommittedPageViewsAreRedelivered() {
+        // Track which offsets were committed
+        List<String> committedOffsets = new ArrayList<>();
+        
+        // Process click first
+        joinEngine.processClick(AdClickEvent.builder()
+                .userId("user_restart")
+                .eventTime(BASE_TIME.plusSeconds(300)) // 12:05
+                .campaignId("campaign_R")
+                .clickId("click_r")
+                .partition(0)
+                .build());
+
+        // Process page view with mock acknowledgment
+        Acknowledgment ack1 = mock(Acknowledgment.class);
+        doAnswer(inv -> { committedOffsets.add("pv_r1"); return null; }).when(ack1).acknowledge();
+        
+        joinEngine.processPageView(PageViewEvent.builder()
+                .userId("user_restart")
+                .eventTime(BASE_TIME.plusSeconds(600)) // 12:10
+                .url("https://example.com")
+                .eventId("pv_r1")
+                .partition(0)
+                .build(), ack1);
+
+        // At this point, page view is buffered but NOT flushed
+        // Offset should NOT be committed yet
+        assertTrue(committedOffsets.isEmpty(), "Offset should not be committed while buffered");
+        verify(outputSink, never()).write(any());
+
+        // === SIMULATE CRASH HERE ===
+        // In real scenario: JVM crashes, in-memory state lost
+        // On restart: Kafka redelivers uncommitted page views
+        
+        // === SIMULATE RESTART ===
+        // Create new instances (simulating fresh start)
+        ClickStateStore newClickStore = new ClickStateStore();
+        WatermarkTracker newWatermarkTracker = new WatermarkTracker(2);
+        OutputSink newOutputSink = mock(OutputSink.class);
+        JoinEngine newJoinEngine = new JoinEngine(newClickStore, newWatermarkTracker, newOutputSink, new SimpleMeterRegistry());
+
+        // Re-process click (would be replayed from Kafka in real scenario)
+        // Note: In production, click offsets are committed immediately, so this 
+        // simulates the case where click was also not yet committed
+        newJoinEngine.processClick(AdClickEvent.builder()
+                .userId("user_restart")
+                .eventTime(BASE_TIME.plusSeconds(300))
+                .campaignId("campaign_R")
+                .clickId("click_r")
+                .partition(0)
+                .build());
+
+        // Re-deliver the page view (Kafka redelivers since offset wasn't committed)
+        Acknowledgment ack2 = mock(Acknowledgment.class);
+        doAnswer(inv -> { committedOffsets.add("pv_r1_retry"); return null; }).when(ack2).acknowledge();
+        
+        newJoinEngine.processPageView(PageViewEvent.builder()
+                .userId("user_restart")
+                .eventTime(BASE_TIME.plusSeconds(600))
+                .url("https://example.com")
+                .eventId("pv_r1")
+                .partition(0)
+                .build(), ack2);
+
+        // Now advance watermark and flush
+        newWatermarkTracker.updateClickWatermark(0, BASE_TIME.plusSeconds(900));
+        newWatermarkTracker.updatePageViewWatermark(0, BASE_TIME.plusSeconds(900));
+        newJoinEngine.maintenanceTask();
+
+        // Verify: output written and offset committed after flush
+        ArgumentCaptor<AttributedPageView> captor = ArgumentCaptor.forClass(AttributedPageView.class);
+        verify(newOutputSink).write(captor.capture());
+        
+        AttributedPageView result = captor.getValue();
+        assertEquals("pv_r1", result.getPageViewId());
+        assertEquals("campaign_R", result.getAttributedCampaignId());
+        assertEquals("click_r", result.getAttributedClickId());
+        
+        // Offset committed only after successful flush
+        assertTrue(committedOffsets.contains("pv_r1_retry"), "Offset should be committed after flush");
+        assertFalse(committedOffsets.contains("pv_r1"), "Original offset should never have been committed");
     }
 
     private void advanceWatermarkAndFlush(Instant time) {

@@ -6,7 +6,9 @@ import com.ebay.challenge.streamprocessor.model.PageViewEvent;
 import com.ebay.challenge.streamprocessor.output.OutputSink;
 import com.ebay.challenge.streamprocessor.state.ClickStateStore;
 import com.ebay.challenge.streamprocessor.state.WatermarkTracker;
-import lombok.RequiredArgsConstructor;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -30,12 +32,20 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class JoinEngine {
 
     private final ClickStateStore clickStore;
     private final WatermarkTracker watermarkTracker;
     private final OutputSink outputSink;
+
+    // Metrics
+    private final Counter clicksProcessed;
+    private final Counter clicksDroppedLate;
+    private final Counter pageViewsProcessed;
+    private final Counter pageViewsDroppedLate;
+    private final Counter attributionsWithClick;
+    private final Counter attributionsWithoutClick;
+    private final Timer flushTimer;
 
     // Buffer to hold page views until they can be safely attributed
     private final ConcurrentHashMap<String, List<PendingPageView>> pendingBuffer = new ConcurrentHashMap<>();
@@ -46,6 +56,26 @@ public class JoinEngine {
     // Track when watermark last changed (for idle detection)
     private volatile Instant lastWatermark = Instant.MIN;
     private final AtomicLong lastWatermarkChangeTime = new AtomicLong(System.currentTimeMillis());
+
+    public JoinEngine(ClickStateStore clickStore, WatermarkTracker watermarkTracker, 
+                      OutputSink outputSink, MeterRegistry meterRegistry) {
+        this.clickStore = clickStore;
+        this.watermarkTracker = watermarkTracker;
+        this.outputSink = outputSink;
+
+        // Register metrics
+        this.clicksProcessed = meterRegistry.counter("stream.clicks.processed");
+        this.clicksDroppedLate = meterRegistry.counter("stream.clicks.dropped.late");
+        this.pageViewsProcessed = meterRegistry.counter("stream.pageviews.processed");
+        this.pageViewsDroppedLate = meterRegistry.counter("stream.pageviews.dropped.late");
+        this.attributionsWithClick = meterRegistry.counter("stream.attributions.with_click");
+        this.attributionsWithoutClick = meterRegistry.counter("stream.attributions.without_click");
+        this.flushTimer = meterRegistry.timer("stream.flush.duration");
+
+        // Gauges for state size
+        meterRegistry.gauge("stream.state.pending_buffer.size", pendingBuffer, ConcurrentHashMap::size);
+        meterRegistry.gauge("stream.state.click_store.size", clickStore, ClickStateStore::getTotalClickCount);
+    }
 
     /**
      * Process an ad click event.
@@ -61,11 +91,13 @@ public class JoinEngine {
         if (watermarkTracker.isClickTooLate(click.getPartition(), click.getEventTime())) {
             log.warn("Dropping late click: {} (EventTime: {})",
                     click.getClickId(), click.getEventTime());
+            clicksDroppedLate.increment();
             return;
         }
 
         clickStore.addClick(click);
         watermarkTracker.updateClickWatermark(click.getPartition(), click.getEventTime());
+        clicksProcessed.increment();
     }
 
     /**
@@ -79,7 +111,8 @@ public class JoinEngine {
     public void processPageView(PageViewEvent pageView, Acknowledgment ack) {
         if (watermarkTracker.isPageViewTooLate(pageView.getPartition(), pageView.getEventTime())) {
             log.warn("Dropping late page view: {}", pageView.getEventId());
-            ack.acknowledge(); // Ack dropped events to avoid reprocessing
+            pageViewsDroppedLate.increment();
+            if (ack != null) ack.acknowledge();
             return;
         }
 
@@ -88,6 +121,7 @@ public class JoinEngine {
                 .add(new PendingPageView(pageView, ack));
 
         watermarkTracker.updatePageViewWatermark(pageView.getPartition(), pageView.getEventTime());
+        pageViewsProcessed.increment();
     }
 
     /**
@@ -101,49 +135,47 @@ public class JoinEngine {
     }
 
     private void flushPendingViews() {
-        Instant globalWatermark = watermarkTracker.getGlobalMinWatermark();
-        Duration allowedLateness = watermarkTracker.getAllowedLateness();
-        
-        // Track if watermark has advanced
-        if (!globalWatermark.equals(lastWatermark)) {
-            lastWatermark = globalWatermark;
-            lastWatermarkChangeTime.set(System.currentTimeMillis());
-        }
-        
-        // Idle timeout: if no watermark progress for configured idle period, flush all pending
-        long idleMs = System.currentTimeMillis() - lastWatermarkChangeTime.get();
-        long idleTimeoutMs = allowedLateness.toMillis(); // Use lateness as idle timeout
-        boolean streamIdle = idleMs > idleTimeoutMs;
-        
-        log.debug("flushPendingViews: watermark={}, idle={}ms, streamIdle={}", globalWatermark, idleMs, streamIdle);
-
-        pendingBuffer.forEach((userId, views) -> {
-            views.removeIf(pending -> {
-                PageViewEvent event = pending.event();
-                // Condition A: Watermark has passed the event time + lateness
-                boolean watermarkPassed = (globalWatermark != Instant.MIN) &&
-                        globalWatermark.isAfter(event.getEventTime().plus(allowedLateness));
-
-                // Condition B: Stream is idle - no new events advancing watermark
-                if (watermarkPassed || streamIdle) {
-                    emitAttributedView(event);
-                    // Commit offset after successful write
-                    if (pending.ack() != null) {
-                        pending.ack().acknowledge();
-                    }
-                    return true;
-                }
-                return false;
-            });
-
-            if (views.isEmpty()) {
-                pendingBuffer.remove(userId);
+        flushTimer.record(() -> {
+            Instant globalWatermark = watermarkTracker.getGlobalMinWatermark();
+            Duration allowedLateness = watermarkTracker.getAllowedLateness();
+            
+            // Track if watermark has advanced
+            if (!globalWatermark.equals(lastWatermark)) {
+                lastWatermark = globalWatermark;
+                lastWatermarkChangeTime.set(System.currentTimeMillis());
             }
+            
+            // Idle timeout: if no watermark progress for configured idle period, flush all pending
+            long idleMs = System.currentTimeMillis() - lastWatermarkChangeTime.get();
+            long idleTimeoutMs = allowedLateness.toMillis();
+            boolean streamIdle = idleMs > idleTimeoutMs;
+            
+            log.debug("flushPendingViews: watermark={}, idle={}ms, streamIdle={}", globalWatermark, idleMs, streamIdle);
+
+            pendingBuffer.forEach((userId, views) -> {
+                views.removeIf(pending -> {
+                    PageViewEvent event = pending.event();
+                    boolean watermarkPassed = (globalWatermark != Instant.MIN) &&
+                            globalWatermark.isAfter(event.getEventTime().plus(allowedLateness));
+
+                    if (watermarkPassed || streamIdle) {
+                        emitAttributedView(event);
+                        if (pending.ack() != null) {
+                            pending.ack().acknowledge();
+                        }
+                        return true;
+                    }
+                    return false;
+                });
+
+                if (views.isEmpty()) {
+                    pendingBuffer.remove(userId);
+                }
+            });
         });
     }
 
     private void emitAttributedView(PageViewEvent view) {
-        // Now that we've waited for the watermark/buffer, we find the best click available
         AdClickEvent click = clickStore.findAttributableClick(view.getUserId(), view.getEventTime());
 
         AttributedPageView attributed = AttributedPageView.builder()
@@ -155,10 +187,16 @@ public class JoinEngine {
                 .attributedClickId(click != null ? click.getClickId() : null)
                 .build();
 
-        String attributed_str = String.format("AttributedPageView{pageViewId='%s', userId='%s', campaignId='%s', clickId='%s'}",
-                attributed.getPageViewId(), attributed.getUserId(), attributed.getAttributedCampaignId(), attributed.getAttributedClickId());
-        log.info("SAVING: {}", attributed_str);
+        log.info("SAVING: AttributedPageView{{pageViewId='{}', userId='{}', campaignId='{}', clickId='{}'}}",
+                attributed.getPageViewId(), attributed.getUserId(), 
+                attributed.getAttributedCampaignId(), attributed.getAttributedClickId());
         outputSink.write(attributed);
+
+        if (click != null) {
+            attributionsWithClick.increment();
+        } else {
+            attributionsWithoutClick.increment();
+        }
     }
 
     private void evictOldClicks() {

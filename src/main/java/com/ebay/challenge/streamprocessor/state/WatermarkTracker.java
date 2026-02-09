@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 @Component
 public class WatermarkTracker {
+    @Getter
     private final Duration allowedLateness;
 
     // Tracks the furthest timestamp seen in each stream per partition
@@ -73,5 +74,4 @@ public class WatermarkTracker {
         return min == Instant.MAX ? Instant.MIN : min;
     }
 
-    public Duration getAllowedLateness() { return allowedLateness; }
 }
