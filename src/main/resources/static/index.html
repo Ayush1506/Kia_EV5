@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stream Attribution Dashboard</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #1a1a2e; color: #eee; padding: 20px; }
+        h1 { text-align: center; margin-bottom: 20px; color: #00d4ff; }
+        .status { text-align: center; margin-bottom: 20px; padding: 10px; border-radius: 8px; }
+        .status.connected { background: #0a3d0a; }
+        .status.disconnected { background: #5c1a1a; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; max-width: 1200px; margin: 0 auto; }
+        .card { background: #16213e; border-radius: 12px; padding: 20px; }
+        .card h2 { font-size: 14px; color: #888; text-transform: uppercase; margin-bottom: 15px; }
+        .metric { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #2a2a4a; }
+        .metric:last-child { border-bottom: none; }
+        .metric-name { color: #aaa; }
+        .metric-value { font-size: 24px; font-weight: bold; color: #00d4ff; }
+        .metric-value.warning { color: #ffaa00; }
+        .metric-value.success { color: #00ff88; }
+        .rate { font-size: 12px; color: #666; }
+        .bar-container { height: 8px; background: #2a2a4a; border-radius: 4px; margin-top: 8px; }
+        .bar { height: 100%; background: linear-gradient(90deg, #00d4ff, #00ff88); border-radius: 4px; transition: width 0.3s; }
+    </style>
+</head>
+<body>
+    <h1>🚀 Stream Attribution Dashboard</h1>
+    <div id="status" class="status disconnected">Connecting...</div>
+    <div class="grid">
+        <div class="card">
+            <h2>📥 Input Throughput</h2>
+            <div class="metric">
+                <span class="metric-name">Clicks Processed</span>
+                <span class="metric-value" id="clicks-processed">0</span>
+            </div>
+            <div class="metric">
+                <span class="metric-name">Page Views Processed</span>
+                <span class="metric-value" id="pageviews-processed">0</span>
+            </div>
+        </div>
+        <div class="card">
+            <h2>⚠️ Late Events Dropped</h2>
+            <div class="metric">
+                <span class="metric-name">Late Clicks</span>
+                <span class="metric-value warning" id="clicks-dropped">0</span>
+            </div>
+            <div class="metric">
+                <span class="metric-name">Late Page Views</span>
+                <span class="metric-value warning" id="pageviews-dropped">0</span>
+            </div>
+        </div>
+        <div class="card">
+            <h2>🎯 Attribution Results</h2>
+            <div class="metric">
+                <span class="metric-name">With Click</span>
+                <span class="metric-value success" id="attr-with-click">0</span>
+            </div>
+            <div class="metric">
+                <span class="metric-name">Without Click (null)</span>
+                <span class="metric-value" id="attr-without-click">0</span>
+            </div>
+            <div class="metric">
+                <span class="metric-name">Success Rate</span>
+                <span class="metric-value success" id="attr-rate">--%</span>
+            </div>
+            <div class="bar-container"><div class="bar" id="attr-bar" style="width: 0%"></div></div>
+        </div>
+        <div class="card">
+            <h2>📊 State Size</h2>
+            <div class="metric">
+                <span class="metric-name">Pending Buffer</span>
+                <span class="metric-value" id="pending-buffer">0</span>
+            </div>
+            <div class="metric">
+                <span class="metric-name">Click Store</span>
+                <span class="metric-value" id="click-store">0</span>
+            </div>
+        </div>
+        <div class="card">
+            <h2>⏱️ Performance</h2>
+            <div class="metric">
+                <span class="metric-name">Flush Duration (avg)</span>
+                <span class="metric-value" id="flush-duration">-- ms</span>
+            </div>
+            <div class="metric">
+                <span class="metric-name">Flush Count</span>
+                <span class="metric-value" id="flush-count">0</span>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const BASE_URL = '/actuator/metrics';
+        const metrics = {
+            'stream.clicks.processed': 'clicks-processed',
+            'stream.clicks.dropped.late': 'clicks-dropped',
+            'stream.pageviews.processed': 'pageviews-processed',
+            'stream.pageviews.dropped.late': 'pageviews-dropped',
+            'stream.attributions.with_click': 'attr-with-click',
+            'stream.attributions.without_click': 'attr-without-click',
+            'stream.state.pending_buffer.size': 'pending-buffer',
+            'stream.state.click_store.size': 'click-store'
+        };
+
+        async function fetchMetric(name) {
+            try {
+                const res = await fetch(`${BASE_URL}/${name}`);
+                if (!res.ok) return null;
+                const data = await res.json();
+                return data.measurements?.[0]?.value ?? null;
+            } catch { return null; }
+        }
+
+        async function fetchFlushTimer() {
+            try {
+                const res = await fetch(`${BASE_URL}/stream.flush.duration`);
+                if (!res.ok) return { count: 0, mean: 0 };
+                const data = await res.json();
+                const count = data.measurements?.find(m => m.statistic === 'COUNT')?.value ?? 0;
+                const total = data.measurements?.find(m => m.statistic === 'TOTAL_TIME')?.value ?? 0;
+                return { count, mean: count > 0 ? (total / count * 1000) : 0 };
+            } catch { return { count: 0, mean: 0 }; }
+        }
+
+        async function update() {
+            let connected = true;
+            for (const [metric, elemId] of Object.entries(metrics)) {
+                const value = await fetchMetric(metric);
+                if (value !== null) {
+                    document.getElementById(elemId).textContent = Math.round(value);
+                } else {
+                    connected = false;
+                }
+            }
+
+            // Attribution rate
+            const withClick = parseFloat(document.getElementById('attr-with-click').textContent) || 0;
+            const withoutClick = parseFloat(document.getElementById('attr-without-click').textContent) || 0;
+            const total = withClick + withoutClick;
+            const rate = total > 0 ? (withClick / total * 100) : 0;
+            document.getElementById('attr-rate').textContent = total > 0 ? `${rate.toFixed(1)}%` : '--%';
+            document.getElementById('attr-bar').style.width = `${rate}%`;
+
+            // Flush timer
+            const flush = await fetchFlushTimer();
+            document.getElementById('flush-duration').textContent = `${flush.mean.toFixed(2)} ms`;
+            document.getElementById('flush-count').textContent = Math.round(flush.count);
+
+            // Status
+            const statusEl = document.getElementById('status');
+            if (connected) {
+                statusEl.textContent = '✅ Connected - Refreshing every 2s';
+                statusEl.className = 'status connected';
+            } else {
+                statusEl.textContent = '❌ Disconnected - Check if processor is running';
+                statusEl.className = 'status disconnected';
+            }
+        }
+
+        update();
+        setInterval(update, 2000);
+    </script>
+</body>
+</html>

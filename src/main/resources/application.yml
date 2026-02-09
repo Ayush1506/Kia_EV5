@@ -2,6 +2,9 @@ spring:
   application:
     name: stream-processor
 
+server:
+  port: 8081
+
 # Kafka Configuration
 kafka:
   bootstrap-servers: localhost:9092
@@ -33,3 +36,13 @@ logging:
     file: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
   file:
     name: ./logs/stream-processor.log
+
+# Actuator / Metrics
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus
+  metrics:
+    tags:
+      application: ${spring.application.name}

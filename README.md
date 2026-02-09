@@ -311,3 +311,41 @@ This ensures:
 - **At-least-once delivery**: Page view offsets committed only after flush to sink
 - **Idempotent writes**: SQLite uses `INSERT OR REPLACE` on page_view_id
 - **Crash recovery**: Buffered page views are redelivered on restart
+
+---
+
+### Metrics & Monitoring
+
+The processor exposes metrics via Spring Boot Actuator at `http://localhost:8081/actuator/metrics`.
+
+**Available Metrics:**
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `stream.clicks.processed` | Counter | Total clicks processed |
+| `stream.clicks.dropped.late` | Counter | Clicks dropped due to lateness |
+| `stream.pageviews.processed` | Counter | Total page views processed |
+| `stream.pageviews.dropped.late` | Counter | Page views dropped due to lateness |
+| `stream.attributions.with_click` | Counter | Attributions with a matching click |
+| `stream.attributions.without_click` | Counter | Attributions with null (no click) |
+| `stream.flush.duration` | Timer | Time spent in flush operations |
+| `stream.state.pending_buffer.size` | Gauge | Current pending page views count |
+| `stream.state.click_store.size` | Gauge | Current clicks in state store |
+
+**Query Examples:**
+
+```bash
+# Get all metrics
+curl http://localhost:8080/actuator/metrics
+
+# Get specific metric
+curl http://localhost:8081/actuator/metrics/stream.clicks.processed
+
+# Health check
+curl http://localhost:8081/actuator/health
+```
+
+**Dashboard:**
+
+Open `http://localhost:8081/` in your browser to view the live metrics dashboard.
+![Dashboard Screenshot](docs/dashboard.png)
